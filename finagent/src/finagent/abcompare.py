@@ -90,10 +90,11 @@ def number_pool(
     findings: Sequence[Finding],
     n_high: int | None = None,
     n_warn: int | None = None,
+    period: str = "",
 ) -> set[float]:
     """从 findings 反推"允许出现的数字"集合。
 
-    三个来源，缺一不可：
+    四个来源，缺一不可：
 
     1. **detail / title / basis 的正文数字**——结论里引用的原始事实。
     2. **evidence 里的数值**——结构化证据。LLM 常把 evidence 的数字
@@ -101,8 +102,13 @@ def number_pool(
     3. **发现计数与列表序号**——"重大 2 项"里的 2、"共 7 项"里的 7。
        这些数字由 findings 本身决定，是合法的推导值。
        漏掉这一源会把所有计数表述都判成幻觉，误报率会高到没法用。
+    4. **报告期里的年份**（可选）——LLM 把 prompt 给的"2025A"写进标题
+       是合法引用，不是幻觉。云端模型比本地模型更爱写报告期，缺这一源
+       会让保真度对"哪家模型更啰嗦"过敏，而不是对幻觉敏感。
     """
     pool: set[float] = set()
+    if period:
+        pool.update(extract_numbers(period))
     for f in findings:
         for text in (f.title, f.detail, f.basis or ""):
             for v in extract_numbers(text or ""):
@@ -144,13 +150,17 @@ def check_fidelity(
     findings: Sequence[Finding],
     n_high: int | None = None,
     n_warn: int | None = None,
+    period: str = "",
 ) -> FidelityReport:
     """核查输出里的每个数字是否有出处。
 
     未标注出处的数字逐个列出——这是给人工复核的清单，
     不是只给一个分数。财务工具要能指出"具体哪个数字有问题"。
+
+    `period` 是 prompt 里给模型的报告期（如 "2025A"）；其中的年份属于
+    合法引用，纳入出处池。不传时行为与修复前完全一致。
     """
-    pool = number_pool(findings, n_high=n_high, n_warn=n_warn)
+    pool = number_pool(findings, n_high=n_high, n_warn=n_warn, period=period)
     nums = extract_numbers(text)
     ungrounded = [v for v in nums if v not in pool]
     return FidelityReport(
@@ -364,6 +374,7 @@ def evaluate(
     reasoner_name: str,
     outputs: Sequence[str],
     findings: Sequence[Finding],
+    period: str = "",
 ) -> ComparisonRow:
     """对一组输出算全部指标。outputs 长度即重复运行次数。"""
     if not outputs:
@@ -374,7 +385,7 @@ def evaluate(
     return ComparisonRow(
         scenario=scenario,
         reasoner=reasoner_name,
-        fidelity=check_fidelity(text, findings, n_high=n_high, n_warn=n_warn),
+        fidelity=check_fidelity(text, findings, n_high=n_high, n_warn=n_warn, period=period),
         coverage=check_coverage(text, findings),
         restatement=check_restatement(text, findings),
         length=len(text),

@@ -230,7 +230,7 @@ def sweep(scenarios: Sequence[Scenario], runs: int, llm_mode: str, stub_mode: st
     for sc in scenarios:
         agent = ReportAgent(llm=NullLLM())
         outs = run_reasoner(agent, sc, runs)
-        rows.append(evaluate(sc.name, "模板（NullLLM）", outs, sc.findings))
+        rows.append(evaluate(sc.name, "模板（NullLLM）", outs, sc.findings, period=sc.period))
 
     # B 侧：LLM 或 stub
     if llm_mode == "api":
@@ -250,7 +250,7 @@ def sweep(scenarios: Sequence[Scenario], runs: int, llm_mode: str, stub_mode: st
     for sc in scenarios:
         agent = ReportAgent(llm=llm)
         outs = run_reasoner(agent, sc, runs)
-        rows.append(evaluate(sc.name, label, outs, sc.findings))
+        rows.append(evaluate(sc.name, label, outs, sc.findings, period=sc.period))
 
     return rows, provenance
 

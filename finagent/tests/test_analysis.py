@@ -1802,6 +1802,23 @@ class TestAbMetrics(unittest.TestCase):
         self.assertLess(rep.score, 1.0)
         self.assertIn(87.4, rep.ungrounded)
 
+    def test_fidelity_accepts_report_period_year(self):
+        """报告期年份是 prompt 给的合法事实，写进标题不算幻觉。
+
+        云端 DeepSeek 爱在标题写「XX 2025A」，本地 4B 恰好不写；
+        缺这一放行会让保真度对模型风格过敏，而非对幻觉敏感。
+        """
+        text = "# 异常项分析说明（示例制造股份 2025A）\n应收账款同比 64.3%。"
+        # 不传 period：保持旧行为，2025 仍被拦（向后兼容）
+        self.assertIn(2025.0, check_fidelity(text, self.findings).ungrounded)
+        # 传 period：年份合法，但编造的 87.4 仍被抓
+        rep = check_fidelity(text, self.findings, period="2025A")
+        self.assertEqual(rep.score, 1.0)
+        self.assertEqual(rep.ungrounded, [])
+        bad = check_fidelity(text + "\n风险敞口 87.4%。", self.findings, period="2025A")
+        self.assertIn(87.4, bad.ungrounded)
+        self.assertNotIn(2025.0, bad.ungrounded)
+
     def test_coverage_counts_covered_titles(self):
         full = "\n".join(f.title for f in self.findings)
         rep = check_coverage(full, self.findings)
