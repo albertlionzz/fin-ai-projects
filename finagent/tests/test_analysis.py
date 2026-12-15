@@ -2363,6 +2363,78 @@ class TestFixtureBridge(unittest.TestCase):
         self.assertIn("cf(整表缺失)", doc["meta"]["note"])
 
 
+def _load_fetch_em_module():
+    """把 scripts/fetch_benchmarks_em.py 当模块加载（东财数据源版）。"""
+    import importlib.util
+
+    path = ROOT / "scripts" / "fetch_benchmarks_em.py"
+    spec = importlib.util.spec_from_file_location("finagent_fetch_benchmarks_em", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestEastmoneyFeed(unittest.TestCase):
+    """东财数据源的纯函数：市场后缀、期号映射、字段映射、精度断言（零网络）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.em = _load_fetch_em_module()
+
+    def test_secucode_suffix(self):
+        self.assertEqual(self.em.secucode("600519"), "600519.SH")
+        self.assertEqual(self.em.secucode("688837"), "688837.SH")
+        self.assertEqual(self.em.secucode("000661"), "000661.SZ")
+        self.assertEqual(self.em.secucode("300300"), "300300.SZ")
+        self.assertEqual(self.em.secucode("830001"), "830001.BJ")
+
+    def test_period_to_date(self):
+        self.assertEqual(self.em.period_to_date("2025AR"), "2025-12-31")
+        self.assertEqual(self.em.period_to_date("2024AR"), "2024-12-31")
+        self.assertEqual(self.em.period_to_date("2025Q3"), "2025-09-30")
+
+    def test_em_rows_full_precision_no_unit_compression(self):
+        """东财完整元值直出，不出现『亿/万』单位压缩——这是替换 auditdog 的核心。"""
+        fb = _load_fetch_module()
+        row = {
+            "OPERATE_INCOME": 13465627318.38,
+            "OPERATE_COST": 1922614260.08,
+            "TOTAL_OPERATE_INCOME": 13465627318.38,
+            "PARENT_NETPROFIT": 2583058408.54,
+            "TOTAL_OPERATE_COST": 9999999999.99,  # 不应被映射
+        }
+        rows = self.em.em_rows_to_finagent(row, income=True)
+        self.assertEqual(fb.parse_amount(rows["OPERATE_INCOME"]), 13465627318.38)
+        self.assertEqual(fb.parse_amount(rows["OPERATE_COST"]), 1922614260.08)
+        self.assertNotIn("TOTAL_OPERATE_COST", rows)
+        for v in rows.values():
+            self.assertNotIn("亿", v)
+            self.assertNotIn("万", v)
+
+    def test_em_rows_rejects_unit_compressed_value(self):
+        """非数值型（如『20.45亿』）必须抛错，不能静默入库——精度闸门。"""
+        with self.assertRaises(ValueError):
+            self.em.em_rows_to_finagent({"OPERATE_INCOME": "20.45亿"}, income=True)
+
+    def test_em_balance_field_alias(self):
+        """流动负债在东财叫 TOTAL_CURRENT_LIAB，不能写成 _LIABILITIES。"""
+        row = {"TOTAL_ASSETS": 100.0, "TOTAL_LIABILITIES": 40.0,
+               "TOTAL_CURRENT_LIAB": 25.0, "ACCOUNTS_RECE": 10.0, "INVENTORY": 5.0}
+        rows = self.em.em_rows_to_finagent(row, income=False)
+        self.assertEqual(rows["TOTAL_CURRENT_LIAB"], "25.00")
+        self.assertNotIn("TOTAL_CURRENT_LIABILITIES", rows)
+
+    def test_em_rows_splits_income_and_balance(self):
+        """利润表/资产负债表字段分组正确，不串门。"""
+        row = {"OPERATE_INCOME": 100.0, "TOTAL_ASSETS": 200.0}
+        inc = self.em.em_rows_to_finagent(row, income=True)
+        bal = self.em.em_rows_to_finagent(row, income=False)
+        self.assertIn("OPERATE_INCOME", inc)
+        self.assertNotIn("TOTAL_ASSETS", inc)
+        self.assertIn("TOTAL_ASSETS", bal)
+        self.assertNotIn("OPERATE_INCOME", bal)
+
+
 def pytest_import(name: str):
     """缺依赖时返回 None，让测试跳过而非报错。"""
     try:

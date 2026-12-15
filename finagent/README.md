@@ -196,7 +196,7 @@ LLM 做不到这一点。所以分工是：
 🟡 MARGIN_EROSION  净利率 8.20% → 5.83%
 ```
 
-200 个单元测试全部通过（含 1 条需 openpyxl 的底稿渲染测试，缺依赖时自动跳过）。
+206 个单元测试全部通过（含 1 条需 openpyxl 的底稿渲染测试，缺依赖时自动跳过）。
 测试分十三层：模型层、序列层、规则层、引擎层、行业基准层、评分参数层、底稿层、
 A/B 指标层、抽取层、编排层、渲染层、研判质量、端到端评测集、
 爬虫解析层、fixture 桥接层。
@@ -333,7 +333,13 @@ detail 里明确写出 `已按工程机械行业分位校准（中位 6.0，p75 
 （风险分只由关注项贡献），矩阵整行同值是数学必然，不是稳定性证据。
 报告里对这类场景单独标注了这一点，避免把"没测到"读成"很稳健"。
 
-### 行业基准接真实数据（auditdog.cn 三大报表）
+### 行业基准接真实数据（auditdog.cn / 东方财富两条链）
+
+> **2026-12-15 新增东财数据源**：`scripts/fetch_benchmarks_em.py` 从东方财富
+> F10 三表接口抓数，产出独立的 `industry_benchmarks.em.json`（完整元值，
+> 非站点 AI 抽取），与 auditdog 链并存、互不覆盖。详见下方"东财数据源"段与
+> `docs/数据源方案调研.md`。局限 9 的"精度 + AI 抽取"两半已解决，
+> "入库不全 + 非审计"仍保留。
 
 `data/benchmarks/industry_benchmarks.json` 是**模拟 fixture**，测试钉在它的具体数值上
 （工程机械 `ar_growth_gap` p75=12.0、小众仪器制造 `n_peers=3` 触发样本量门槛），
@@ -355,6 +361,33 @@ python scripts/run.py analyze --cur X_2025A.json --prev X_2024A.json \
 一家公司要 4 次请求：资产负债表与利润表各取 2025AR / 2024AR 两期
 （页面只显示单期单值，没有上年同期列）。全行业按 `/data` 分页枚举，
 每页 50 家，按 ROE 降序。
+
+### 东财数据源（方案 A，2026-12-15 实跑入库）
+
+飞哥拍板方案 A 后，`scripts/fetch_benchmarks_em.py` 已抓完五行业真实数据，
+产出 `industry_benchmarks.em.json`——**完整元值**（`13465627318.38`）、
+结构化报送、非站点 AI 抽取，解决局限 9 的"精度 + AI 抽取"两半。
+
+```bash
+# 重抓（清单用 auditdog 缓存，三表走东财；零依赖，标准库 urllib）
+python scripts/fetch_benchmarks_em.py --industries 食品饮料 --delay 0.3 \
+  --out data/benchmarks/industry_benchmarks.em.json \
+  --report data/benchmarks/build_report_em.json
+
+# 用时指过去（与 auditdog 簿并存，通过 --benchmarks 选）
+python scripts/run.py analyze --cur X_2025A.json --prev X_2024A.json \
+  --benchmarks data/benchmarks/industry_benchmarks.em.json
+```
+
+**实测结论**：五行业 `n_peers` 与 auditdog 簿完全相同（103/485/305/521/457）；
+20 格 p75 最大绝对差 **0.39pct**、最大相对差 3.29%，判定口径零漂移。
+5 家真实样本两簿触发集合零差异。5 行业 8 条跨源告警逐家归因后确认是
+**auditdog 概览列取了上一期 + 整百万圆整**（营收偏差几乎为 0，东财三表
+内部恒等式成立），不是东财数据错——恰好实证换源价值；2 条网络 tunnel
+错误重跑命中缓存即补齐。详见设计说明第十六节。
+
+**仍未解决**：入库不全（688837 信诺维在东财同样缺 `OPERATE_COST`，
+收入与 auditdog 逐位一致，疑似同源）与非审计数据——局限 9 只关掉一半。
 
 **四个必须交代的口径问题**，每一个都可能让基准悄悄失真：
 
@@ -624,9 +657,10 @@ finagent/
 │   ├── run.py          CLI：analyze / workpaper / extract / rules / batch
 │   ├── sensitivity.py  风险分参数敏感性分析（scale × 权重比网格）
 │   ├── fetch_benchmarks.py      从 auditdog.cn 抓三大报表，构建真实行业基准簿
+│   ├── fetch_benchmarks_em.py   从东方财富 F10 三表接口抓数（完整元值，非 AI 抽取）
 │   ├── build_fixture_from_raw.py 把爬虫缓存还原成 finagent statement JSON
 │   └── ab_test.py      研判质量 A/B 对比（--stub 框架自检 / --llm api 真实模型）
-├── tests/test_analysis.py  200 个单元测试
+├── tests/test_analysis.py  206 个单元测试
 ├── data/
 │   ├── statements/
 │   │   ├── 示例制造_2024A/2025A.json      两期 fixture（7 类异常，gold 集断言用）
@@ -637,7 +671,8 @@ finagent/
 │   └── benchmarks/
 │       ├── industry_benchmarks.json       模拟 fixture（测试钉住具体数值，勿覆盖）
 │       ├── industry_benchmarks.auditdog.json  真实抓取产出（fetch_benchmarks.py 生成）
-│       └── raw/                           HTML 缓存与 404 标记（gitignore，可重新生成）
+│       ├── industry_benchmarks.em.json        东财抓取产出（fetch_benchmarks_em.py 生成）
+│       └── raw/                           HTML/JSON 缓存与标记（gitignore，可重新生成）
 └── artifacts/          生成的报告、底稿、敏感性与 A/B 结果
 ```
 
@@ -715,10 +750,14 @@ finagent/
    基准存在幸存者偏差；站点 `/data` 的行业公司数（食品饮料 122）与其 compare API 的
    `sample_size`（84）口径不一致，本工具取前者。   此外只有 4 条规则支持校准，
    `OCF_DIVERGE`、`GOODWILL` 等仍是全市场固定线。
-   **后续调研（2026-12-15）**：见 `docs/数据源方案调研.md`——东财 F10 接口实测
-   返回完整元值、字段同源、零依赖，可换掉"精度+AI 抽取"两半；但 688837 在东财
-   同样缺 `OPERATE_COST` 且与 auditdog 收入逐位一致（疑似同源），"入库不全+
-   非审计"换源关不掉。三个选项 A/B/C 待拍板，本局限**尚未关闭**。
+   **2026-12-15 方案 A 已落地（部分关闭）**：飞哥拍板东财替换，
+   `scripts/fetch_benchmarks_em.py` 已产出 `industry_benchmarks.em.json`
+   （五行业、完整元值、20 格 p75 与 auditdog 最大差 0.39pct）。
+   **"精度 + AI 抽取"两半已关闭**；剩余两半——**入库不全**（688837 在东财
+   同样缺 `OPERATE_COST`，与 auditdog 收入逐位一致，疑似同源）与**非审计数据**
+   （东财也是第三方再加工层，非交易所一手 XBRL）——换源关不掉，
+   需官方 XBRL 或第二源，见 `docs/数据源方案调研.md` 选项 B/C。
+   本局限从"全开"收窄为"仅剩入库不全 + 非审计"。
 10. **p75 分位本身带约 5pct 的门槛不确定性**：增长类指标的材料性门槛定在
     "基期科目 < 基期营收 0.1%"，离线重算 0.5% / 1.0% 两档会让
     食品饮料 `ar_growth_gap` 的 p75 从 23.63 降到 18.04。没有为了数字好看
