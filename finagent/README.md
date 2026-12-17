@@ -91,7 +91,7 @@ python scripts/parse_pdf.py crosscheck --pdf ../.scratch/000661_2024AR.pdf \
 python scripts/parse_pdf.py dump-text --pdf <pdf> --out report.txt
 python scripts/parse_pdf.py parse --text report.txt --period 2024A
 
-# 11. 单元测试（含 21 个 PDF 解析测试，核心逻辑无需 pypdf）
+# 11. 单元测试（含 28 个 PDF 解析测试，核心逻辑无需 pypdf）
 python -m unittest discover -s tests
 ```
 
@@ -679,9 +679,10 @@ finagent/
 │   └── ab_test.py      研判质量 A/B 对比（--stub 框架自检 / --llm api 真实模型）
 ├── tests/
 │   ├── test_analysis.py  206 个单元测试
-│   └── test_pdfparse.py  21 个 PDF 解析测试（文本层/映射层/防线层/端到端）
+│   └── test_pdfparse.py  28 个 PDF 解析测试（文本层/映射层/防线层/双行业端到端）
 ├── data/raw/
-│   └── 长春高新2024年报_三表摘录.txt   真实年报 PDF 抽取文本（端到端 fixture，无需 pypdf）
+│   ├── 长春高新2024年报_三表摘录.txt   医药生物 / 元单位 / 无附注列（端到端 fixture）
+│   └── 三一重工2024年报_三表摘录.txt   机械设备 / 千元单位 / 有附注列（跨行业 fixture）
 ├── data/
 │   ├── statements/
 │   │   ├── 示例制造_2024A/2025A.json      两期 fixture（7 类异常，gold 集断言用）
@@ -790,6 +791,13 @@ finagent/
    **交叉验证第三方读数**，不是替代基准簿——PDF 版式敏感、慢，不适合全市场。
    "非审计"这一半因 PDF 本身就是审计年报原文而实质缓解，但自动化抽取仍需
    人工复核关键科目；"没年报"的公司（688837）依旧无解。局限 9 维持"部分关闭"。
+   **2026-12-17 跨行业验证（§17.7/17.8）**：三一重工 600031（制造业、千元
+   单位、附注列+多处跨行科目名）实测 17 科目、恒等式零差、营收/成本与东财
+   逐位一致——直接补上"auditdog 查不到三一"的覆盖缺口。跨行业跑第二家抓出
+   4 个静默 bug（附注号当金额、恒等式空转、括号插入语/跨行、跨行归母净利），
+   已全修并钉进单测；还实测发现东财 `PARENT_NETPROFIT` 与年报原文对不上
+   （59.56 亿 vs 59.75 亿），而年报内部归母+少数股东=净利润自洽——演示了
+   PDF 核对第三方读数的核心价值。
 10. **p75 分位本身带约 5pct 的门槛不确定性**：增长类指标的材料性门槛定在
     "基期科目 < 基期营收 0.1%"，离线重算 0.5% / 1.0% 两档会让
     食品饮料 `ar_growth_gap` 的 p75 从 23.63 降到 18.04。没有为了数字好看

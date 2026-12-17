@@ -68,9 +68,13 @@ _PDF_ITEMS: dict[str, tuple[str, int]] = {
     "管理费用": ("admin_expense", 2),
     "研发费用": ("rd_expense", 2),
     "财务费用": ("finance_expense", 2),
-    # 资产负债表：归母权益优先于所有者权益合计
+    # 资产负债表：归母权益优先于所有者权益合计。
+    # A 股年报常见"（或股东权益）"插入语（三一重工 600031 实测）：
+    # "归属于母公司所有者权益（或股东权益）合计" / "所有者权益（或股东权益）合计"
+    "归属于母公司所有者权益（或股东权益）合计": ("net_assets", 3),
     "归属于母公司所有者权益合计": ("net_assets", 3),
     "归属于母公司股东权益合计": ("net_assets", 3),
+    "所有者权益（或股东权益）合计": ("total_equity", 2),
     "所有者权益合计": ("total_equity", 2),
     "股东权益合计": ("total_equity", 2),
     "资产总计": ("total_assets", 3),
@@ -245,6 +249,42 @@ def _looks_truncated(amount: float) -> bool:
     )
 
 
+# 附注索引列：年报表格常在科目名与金额间插一列注释号，形如
+#   "其中：营业成本  七、54   57,216,959   54,051,053"
+#   "应收账款      十九、1   25,516,530   24,164,729"
+# 附注号本身是数字（54 / 1），若按"行尾数字"抓会把附注号当金额——实测
+# 三一重工 600031 因此把营业成本 572 亿读成 5.4 万（附注号 54）。必须剔除。
+# 特征：中文数字或（数字）后跟顿号/逗号，再跟纯数字，且**无千分位分隔符**。
+# 关键约束：顿号后的数字必须是**短号**(1~3 位)且后面不能紧跟数字或逗号——
+# 否则 "一、935,000,000.00" 里的 "一、935" 会被当附注号删掉，金额被吃掉首位
+# （实测把 9.35 亿读成 0）。真附注号形如 "七、54 " / "十九、1 "，号后是空格。
+_NOTE_REF_RE = re.compile(
+    r"(?:[一二三四五六七八九十百]+|\d{1,2}|[（(][一二三四五六七八九十百\d]+[）)])\s*[、,，]\s*\d{1,2}(?![\d,])\s*"
+)
+
+def _line_amounts(line: str) -> tuple[list[float], int]:
+    """返回 (行内识别到的金额列表, 第一个金额在清洗后行内的起始位置)。
+
+    两步：①先从行里删掉附注索引号（"七、54"这种），②再用行尾数字正则取
+    本期/上期金额。**不用数字位数区分附注号和金额**——年报科目金额也可能
+    很小（如每股收益 5.38、小额科目 600），按位数切会误伤。附注号的唯一
+    可靠特征是"中文数字/序号 + 顿号 + 数字"这个结构本身。
+    """
+    # 用等长空格替换附注号，保证清洗前后位置一一对应——调用方要用 pos 切原始行取科目名
+    cleaned = _NOTE_REF_RE.sub(lambda m: " " * len(m.group(0)), line)
+    m = _TRAILING_NUMS_RE.search(cleaned)
+    if not m:
+        return [], -1
+    amounts = _AMOUNT_RE.findall(m.group(1))
+    vals: list[float] = []
+    for a in amounts:
+        try:
+            vals.append(_to_amount(a))
+        except ValueError:
+            continue
+    return vals, m.start(1)
+
+
 def _parse_block(
     block: str,
     *,
@@ -254,29 +294,51 @@ def _parse_block(
     """解析单个报表区块，返回 {key: (值, 优先级)} 与未识别行。
 
     用优先级字典而非直接覆盖：处理"净利润/归母净利润"同块出现时归母胜出。
+
+    跨行科目名：年报里长科目会折成多行，数字落在最后一行且该行金额前
+    没有科目名（"归属于母公司所有者权益 / （或股东权益）合计 / 71,953,244"）。
+    做法：累积最近的无金额文字行，遇到"金额前无文字"的行时接上做科目名。
     """
     picked: dict[str, tuple[float, int]] = {}
     unrecognized: list[str] = []
+    pending: list[str] = []  # 累积的跨行科目名片段
     for raw in block.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = _TRAILING_NUMS_RE.search(line)
-        if not m:
-            continue
-        nums_group = m.group(1)
-        amounts = _AMOUNT_RE.findall(nums_group)
+        amounts, pos = _line_amounts(line)
         if not amounts:
+            # 无金额的文字行：可能是跨行科目名，暂存
+            if re.search(r"[\u4e00-\u9fff]", line):
+                pending.append(line)
             continue
-        try:
-            first = _to_amount(amounts[0])
-        except ValueError:
-            continue
+
+        name_part = line[:pos] if pos >= 0 else ""
+        # 剔除科目名尾部的附注号（"营业成本 七、54 " → "营业成本 "）
+        name_part = _NOTE_REF_RE.sub(" ", name_part)
+        # 剥离行首序号（"1.归属于母公司股东的净利润" → "归属于母公司股东的净利润"）
+        name_part = _PREFIX_RE.sub("", name_part.strip())
+
+        first = amounts[0]
         if strict_precision and _looks_truncated(first):
-            continue  # 可疑压缩值不当审计数据用，记为未识别
-        hit = _match_item(line[: m.start()])
+            pending = []
+            continue  # 可疑压缩值不当审计数据用
+
+        # 科目名匹配：先试当前行，失败再试"暂存跨行片段 + 当前行"。
+        # 年报长科目折行有两种：(a) 数字独占一行（前无文字）；
+        # (b) 续行带括号注释如 '以"-"号填列） 5,975,451'（前文字非科目）。
+        # 三一重工 600031 归母净利润属 (b)，只看当前行会误取合并净利润。
+        hit = _match_item(name_part)
+        if hit is None and pending:
+            for k in range(len(pending), 0, -1):
+                candidate = "".join(pending[-k:]) + name_part
+                hit = _match_item(candidate)
+                if hit is not None:
+                    break
+        pending = []
         if hit is None:
-            continue  # 普通科目行（货币资金、应付账款…）静默跳过，不污染 unrecognized
+            # 普通科目行（货币资金、应付账款…）静默跳过，不污染 unrecognized
+            continue
         key, prio = hit
         value = first * unit_scale
         if key not in picked or prio > picked[key][1]:
@@ -361,15 +423,23 @@ def parse_annual_report(
         ta = items.get("total_assets")
         tl = items.get("total_liabilities")
         te = items.get("total_equity")
-        if ta is not None and tl is not None and te is not None:
-            diff = abs(ta - (tl + te))
-            meta["identity_diff"] = diff
-            if diff > identity_tolerance:
-                raise ValueError(
-                    "资产负债表恒等式不成立：资产 "
-                    f"{ta:,.2f} ≠ 负债 {tl:,.2f} + 权益 {te:,.2f}（差 {diff:,.2f} 元）。"
-                    "可能串到母公司表或取错列，请人工核对。"
-                )
+        # 关键科目缺任一就 raise——绝不能静默跳过校验。实测三一重工因跨行
+        # 科目名解析失败，te 缺失使校验空转，营业成本错成 5.4 万却一路绿灯。
+        missing = [k for k, v in (("total_assets", ta), ("total_liabilities", tl),
+                                  ("total_equity", te)) if v is None]
+        if missing:
+            raise ValueError(
+                "恒等式校验所需科目缺失：" + "、".join(missing) +
+                "。资产负债表可能串到母公司表、或跨行科目名未解析，拒绝输出半成品。"
+            )
+        diff = abs(ta - (tl + te))  # type: ignore[operator]
+        meta["identity_diff"] = diff
+        if diff > identity_tolerance:
+            raise ValueError(
+                "资产负债表恒等式不成立：资产 "
+                f"{ta:,.2f} ≠ 负债 {tl:,.2f} + 权益 {te:,.2f}（差 {diff:,.2f} 元）。"
+                "可能串到母公司表或取错列，请人工核对。"
+            )
 
     return FinancialStatement(period=period, items=items, meta=meta)
 
