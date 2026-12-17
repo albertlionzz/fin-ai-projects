@@ -26,7 +26,8 @@
 ## 快速开始
 
 ```bash
-# 环境：Python 3.13+，无需 pip install 任何东西
+# 环境：Python 3.13+，核心功能无需 pip install 任何东西
+# （例外：年报 PDF 解析需可选依赖 pypdf —— pip install pypdf；纯文本解析不需要）
 export PYTHONPATH=src        # Windows: set PYTHONPATH=src
 
 # 1. 分析两期报表（示例数据已刻意植入 7 类异常）
@@ -79,7 +80,18 @@ python scripts/run.py extract --text data/raw/示例公司2025年报摘录.txt -
 # 9. 批量分析一个目录（按 <主体>_<YYYYA>.json 自动配对相邻两期）
 python scripts/run.py batch --dir data/statements --md-dir artifacts/batch
 
-# 10. 单元测试
+# 10. 年报 PDF → 三表抽取（局限 9 单份核对；pypdf 可选依赖，pip install pypdf）
+python scripts/parse_pdf.py fetch --code 000661 --org-id gssz0000661 --year 2024 \
+    --out ../.scratch/000661_2024AR.pdf          # 从巨潮下载（纯代码常查不到，需 orgId）
+python scripts/parse_pdf.py parse --pdf ../.scratch/000661_2024AR.pdf \
+    --period 2024A --company 长春高新 --out ../.scratch/000661_2024A.json
+python scripts/parse_pdf.py crosscheck --pdf ../.scratch/000661_2024AR.pdf \
+    --period 2024A --reference data/statements/长春高新_2024A.json --tol 0.01
+# 无 pypdf 也能跑核心解析：先 dump-text 再用 parse --text（测试即走这条路）
+python scripts/parse_pdf.py dump-text --pdf <pdf> --out report.txt
+python scripts/parse_pdf.py parse --text report.txt --period 2024A
+
+# 11. 单元测试（含 21 个 PDF 解析测试，核心逻辑无需 pypdf）
 python -m unittest discover -s tests
 ```
 
@@ -654,6 +666,7 @@ finagent/
 │   ├── workpaper.py    WorkingPaper / Procedure / CrossReference / Signoff + md/xlsx 渲染
 │   ├── abcompare.py    研判质量四维指标（保真 / 覆盖 / 复述 / 可复算）
 │   ├── agents.py       LLM Protocol / ExtractAgent / AuditAgent / ReportAgent / Orchestrator
+│   ├── pdfparse.py     年报 PDF 三表抽取（PDF→文本 与 文本→科目 分层；核心纯标准库）
 │   ├── render.py       console + markdown 两种渲染（多期时横向铺开全部期间）
 │   └── __init__.py
 ├── scripts/
@@ -662,8 +675,13 @@ finagent/
 │   ├── fetch_benchmarks.py      从 auditdog.cn 抓三大报表，构建真实行业基准簿
 │   ├── fetch_benchmarks_em.py   从东方财富 F10 三表接口抓数（完整元值，非 AI 抽取）
 │   ├── build_fixture_from_raw.py 把爬虫缓存还原成 finagent statement JSON
+│   ├── parse_pdf.py    年报 PDF 抽取 / 巨潮下载 / 第三方源逐科目核对
 │   └── ab_test.py      研判质量 A/B 对比（--stub 框架自检 / --llm api 真实模型）
-├── tests/test_analysis.py  206 个单元测试
+├── tests/
+│   ├── test_analysis.py  206 个单元测试
+│   └── test_pdfparse.py  21 个 PDF 解析测试（文本层/映射层/防线层/端到端）
+├── data/raw/
+│   └── 长春高新2024年报_三表摘录.txt   真实年报 PDF 抽取文本（端到端 fixture，无需 pypdf）
 ├── data/
 │   ├── statements/
 │   │   ├── 示例制造_2024A/2025A.json      两期 fixture（7 类异常，gold 集断言用）
@@ -764,6 +782,14 @@ finagent/
    **个人可公开获取的 A 股 XBRL 实例路径未找到**（§16.6）。剩余可落地路径
    只剩选项 B（Tushare 双源，需积分）或 PDF 解析，均补不了"没年报"的公司。
    本局限从"全开"收窄为"仅剩无年报 + 非审计"。
+   **2026-12-17 PDF 解析路径已落地（单份核对，非全市场回测）**：
+   `src/finagent/pdfparse.py` + `scripts/parse_pdf.py` 从巨潮年报 PDF 抽三大
+   报表（pypdf 为可选依赖，核心解析纯标准库）。长春高新 2024/2023 年报实测
+   17 科目、恒等式零差、数值与东财逐位一致（完整元值）；`crosscheck` 子命令
+   逐科目核对第三方源，故意造错的商誉被抓出 93.978% 差异。用途定位为
+   **交叉验证第三方读数**，不是替代基准簿——PDF 版式敏感、慢，不适合全市场。
+   "非审计"这一半因 PDF 本身就是审计年报原文而实质缓解，但自动化抽取仍需
+   人工复核关键科目；"没年报"的公司（688837）依旧无解。局限 9 维持"部分关闭"。
 10. **p75 分位本身带约 5pct 的门槛不确定性**：增长类指标的材料性门槛定在
     "基期科目 < 基期营收 0.1%"，离线重算 0.5% / 1.0% 两档会让
     食品饮料 `ar_growth_gap` 的 p75 从 23.63 降到 18.04。没有为了数字好看
