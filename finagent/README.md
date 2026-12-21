@@ -91,7 +91,7 @@ python scripts/parse_pdf.py crosscheck --pdf ../.scratch/000661_2024AR.pdf \
 python scripts/parse_pdf.py dump-text --pdf <pdf> --out report.txt
 python scripts/parse_pdf.py parse --text report.txt --period 2024A
 
-# 11. 单元测试（含 28 个 PDF 解析测试，核心逻辑无需 pypdf）
+# 11. 单元测试（含 38 个 PDF 解析测试，核心逻辑无需 pypdf）
 python -m unittest discover -s tests
 ```
 
@@ -679,10 +679,11 @@ finagent/
 │   └── ab_test.py      研判质量 A/B 对比（--stub 框架自检 / --llm api 真实模型）
 ├── tests/
 │   ├── test_analysis.py  206 个单元测试
-│   └── test_pdfparse.py  28 个 PDF 解析测试（文本层/映射层/防线层/双行业端到端）
+│   └── test_pdfparse.py  38 个 PDF 解析测试（文本层/映射层/防线层/五行业端到端）
 ├── data/raw/
 │   ├── 长春高新2024年报_三表摘录.txt   医药生物 / 元单位 / 无附注列（端到端 fixture）
-│   └── 三一重工2024年报_三表摘录.txt   机械设备 / 千元单位 / 有附注列（跨行业 fixture）
+│   ├── 三一重工2024年报_三表摘录.txt   机械设备 / 千元单位 / 有附注列（跨行业 fixture）
+│   └── 万科A2024年报_三表摘录.txt      房地产 / 元单位 / 亏损年+括号负数（跨行业 fixture）
 ├── data/
 │   ├── statements/
 │   │   ├── 示例制造_2024A/2025A.json      两期 fixture（7 类异常，gold 集断言用）
@@ -798,6 +799,12 @@ finagent/
    已全修并钉进单测；还实测发现东财 `PARENT_NETPROFIT` 与年报原文对不上
    （59.56 亿 vs 59.75 亿），而年报内部归母+少数股东=净利润自洽——演示了
    PDF 核对第三方读数的核心价值。
+   **2026-12-21 批量冒烟（§17.9）**：扩到五行业五家（长春高新/三一重工/
+   中芯国际/万科 A/立讯精密），各 17 科目、恒等式零差，东财逐位核对通过；
+   再抓 5 个静默 bug（跨表污染、纯数字附注号、括号负数、亏损科目别名、
+   单位探测锚点）全修并钉进单测。招行 600036 因繁体+自定义字体编码致
+   pypdf 文本层乱码，解析器优雅失败（清晰报错、不吐假数据）。PDF 解析
+   robustness 已压到五类版式，仍定位单份核对、局限 9 维持"部分关闭"。
 10. **p75 分位本身带约 5pct 的门槛不确定性**：增长类指标的材料性门槛定在
     "基期科目 < 基期营收 0.1%"，离线重算 0.5% / 1.0% 两档会让
     食品饮料 `ar_growth_gap` 的 p75 从 23.63 降到 18.04。没有为了数字好看

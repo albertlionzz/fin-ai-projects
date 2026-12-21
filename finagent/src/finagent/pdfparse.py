@@ -57,8 +57,13 @@ _PDF_ITEMS: dict[str, tuple[str, int]] = {
     # 利润表：归母优先于净利润总额
     "归属于母公司股东的净利润": ("net_profit", 3),
     "归属于母公司所有者的净利润": ("net_profit", 3),
+    # 亏损公司标准写法（万科 000002 实测）：科目名插入"(亏损)/"，如
+    # "归属于母公司股东的净(亏损)/利润" / "净(亏损)/利润"（归一化去空白后）。
+    "归属于母公司股东的净(亏损)/利润": ("net_profit", 3),
+    "归属于母公司所有者的净(亏损)/利润": ("net_profit", 3),
     "归母净利润": ("net_profit", 3),
     "净利润": ("net_profit", 2),          # 含少数股东损益，次选
+    "净(亏损)/利润": ("net_profit", 2),   # 亏损年合并口径，次选
     "营业总收入": ("revenue", 3),
     "营业收入": ("revenue", 2),
     "主营业务收入": ("revenue", 2),
@@ -90,6 +95,20 @@ _PDF_ITEMS: dict[str, tuple[str, int]] = {
     "经营活动现金流量净额": ("operating_cash_flow", 3),
 }
 
+# 每个标准 key 只属于一张表。跨表污染防御（中芯国际 688981 实测）：
+# 现金流量表标题后紧跟"合并所有者权益变动表"，不在停止锚点里 → cf 块一路
+# 吞到文末，把附注里"子公司负债合计 7,565,064"当成总负债，覆盖了 bs 块的
+# 真值 124,307,508。限域后即使某块切分跑飞，别名相同的科目也冲不掉别的表。
+_KEY_TABLE: dict[str, str] = {
+    "net_assets": "bs", "total_equity": "bs", "total_assets": "bs",
+    "total_liabilities": "bs", "current_assets": "bs", "current_liabilities": "bs",
+    "accounts_receivable": "bs", "inventory": "bs", "goodwill": "bs",
+    "net_profit": "is", "revenue": "is", "cost_of_sales": "is",
+    "selling_expense": "is", "admin_expense": "is", "rd_expense": "is",
+    "finance_expense": "is",
+    "operating_cash_flow": "cf",
+}
+
 # 科目行前缀：中文序号、项目符号、"其中/加/减/其中：" 等引导词。
 _PREFIX_RE = re.compile(
     r"^\s*(?:[一二三四五六七八九十]+[、.．]|\d+[.．、]|（[一二三四五六七八九十\d]+）|\([一二三四五六七八九十\d]+\)|其中[:：]?|加[:：]?|减[:：]?|其中|其中：)\s*"
@@ -100,9 +119,15 @@ _PREFIX_RE = re.compile(
 # \d{1,3}(?:,\d{3})*，引擎会把 "1000" 只吃掉前三位 "100"——实测踩过。
 # 所以用 (带逗号的完整分组 | 纯数字串) 的二选一，纯数字分支 \d+ 吃满。
 _AMOUNT_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+# 行尾金额：最多取 2 个（本期 + 上期）。严格锁死 2 个上限——万科 000002
+# 实测一行有 3 个数字（纯数字附注号 42 + 本期 + 上期），若允许 3 个会把附注号
+# 当金额。取行尾最后 2 个，附注号（在金额之前）自然被排除。
 _TRAILING_NUMS_RE = re.compile(
-    r"((?:-?[\d,]+(?:\.\d+)?\s+){1,2}-?[\d,]+(?:\.\d+)?)\s*$"
+    r"((?:-?[\d,]+(?:\.\d+)?\s+){0,1}-?[\d,]+(?:\.\d+)?)\s*$"
 )
+# 会计括号负数：金额本体带千分位和小数点，如 (49,478,429,211.96)。
+# 要求括号内至少有一个逗号或小数点，避免误伤科目插入语 "(亏损)" / "(1)"。
+_PAREN_NEG_RE = re.compile(r"\(([\d,]+\.\d+|\d{1,3}(?:,\d{3})+)\)")
 
 # 表头单位：认定元/万元，用于精度断言与换算标记（本模型 items 存元）。
 # 兼容两种写法："单位：万元" 与年报常见的 "财务附注中报表的单位为：万元"。
@@ -115,8 +140,15 @@ _TABLE_ANCHORS = {
     "is": re.compile(r"合并利润表"),
     "cf": re.compile(r"合并现金流量表"),
 }
-# 遇到母公司表 / 下一张合并表的标题就停止当前区块，防止串表。
-_TABLE_STOPS = re.compile(r"母公司(资产负债表|利润表|现金流量表)|合并(资产负债表|利润表|现金流量表)")
+# 遇到母公司表 / 下一张合并表 / 所有者权益变动表的标题就停止当前区块，防止串表。
+# 所有者权益变动表必须纳入：中芯国际 688981 现金流量表后紧跟"合并所有者权益
+# 变动表"，旧锚点漏掉它 → cf 块吞并整份附注（实测 4841 行），附注里子公司
+# "负债合计 7,565,064" 冲掉真值。
+_TABLE_STOPS = re.compile(
+    r"母公司(资产负债表|利润表|现金流量表|所有者权益变动表)"
+    r"|合并(资产负债表|利润表|现金流量表|所有者权益变动表)"
+    r"|(?:合并|母公司)?财务报表附注"
+)
 
 
 # ---------------------------------------------------------------- 文本层
@@ -272,6 +304,13 @@ def _line_amounts(line: str) -> tuple[list[float], int]:
     """
     # 用等长空格替换附注号，保证清洗前后位置一一对应——调用方要用 pos 切原始行取科目名
     cleaned = _NOTE_REF_RE.sub(lambda m: " " * len(m.group(0)), line)
+    # 会计括号负数（万科 000002 亏损实测）："(49,478,429,211.96)" 表示 -494.78 亿。
+    # 若不归一，括号会打断行尾数字连续匹配，导致跳过本期取到上期正数（假盈）。
+    # 用等长替换保持位置对齐：左括号位放 '-'，其余字符平移，右括号位补空格。
+    def _paren_neg(mm: re.Match[str]) -> str:
+        inner = mm.group(1)
+        return "-" + inner + " " * (len(mm.group(0)) - len(inner) - 1)
+    cleaned = _PAREN_NEG_RE.sub(_paren_neg, cleaned)
     m = _TRAILING_NUMS_RE.search(cleaned)
     if not m:
         return [], -1
@@ -392,7 +431,10 @@ def parse_annual_report(
         ValueError：三表全缺、无有效科目、或恒等式校验失败。
     """
     blocks = split_table_blocks(text.splitlines())
-    scale, unit_label = detect_unit_scale(text)
+    # 单位探测优先锚定资产负债表块：正文（管理层讨论）里常混有其他单位标注
+    # （万科 000002 实测 p11-12"单位：元"、p16"单位：万元"，全文第一个恰好
+    # 蒙对；若某年报顺序相反就会差 1 万倍）。报表块开头的"单位：X"才是权威。
+    scale, unit_label = detect_unit_scale(blocks.get("bs") or text)
 
     items: dict[str, float] = {}
     for kind, block in blocks.items():
@@ -400,7 +442,12 @@ def parse_annual_report(
             continue
         picked, _ = _parse_block(block, unit_scale=scale, strict_precision=strict_precision)
         for key, (value, _prio) in picked.items():
-            items[key] = value  # 三表之间 key 不冲突（net_profit 只在利润表）
+            # 限域：key 只认自己那张表。即使本块切分跑飞吞进附注，别的表名科目
+            # 也不许覆盖——中芯国际 688981 的 cf 块吞并附注后，子公司"负债合计"
+            # 曾冲掉 bs 块真值（124,307,508 → 7,565,064）。
+            if _KEY_TABLE.get(key) != kind:
+                continue
+            items[key] = value
 
     if not items:
         raise ValueError(

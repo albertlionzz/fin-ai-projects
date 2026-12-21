@@ -313,5 +313,136 @@ class TestEndToEndManufacturing(unittest.TestCase):
         self.assertLess(self.st.get("net_profit"), 6092538000.0)  # 小于合并净利润
 
 
+class TestCrossIndustryBugs(unittest.TestCase):
+    """跨行业批量冒烟暴露的版式坑——逐个钉死，防回归。
+
+    覆盖中芯国际 688981（跨表污染）、万科 000002（纯数字附注号 / 括号负数 /
+    亏损科目别名）、单位探测锚定。修法均为泛化增强，迁就版式而非某一家。
+    """
+
+    def test_pure_numeric_note_ref_takes_last_two_amounts(self):
+        """万科纯数字附注号：一行 3 个数（附注号 42 + 本期 + 上期），只取后 2 个。
+
+        旧版 _TRAILING_NUMS_RE 允许最多 3 个数，把附注号 42 当本期 → 营收 42 元。
+        """
+        from finagent.pdfparse import _line_amounts
+        line = "一、营业总收入 42 343,176,440,712.96 465,739,076,702.23"
+        amounts, _pos = _line_amounts(line)
+        self.assertEqual(amounts[0], 343176440712.96)
+        self.assertEqual(amounts[1], 465739076702.23)
+        self.assertNotIn(42.0, amounts)
+
+    def test_chinese_note_ref_still_works(self):
+        """回归：三一"七、54"中文附注号形态仍正确（上一条修复不能破坏它）。"""
+        from finagent.pdfparse import _line_amounts
+        line = "其中：营业成本 七、54 57,216,959 54,051,053"
+        amounts, _pos = _line_amounts(line)
+        self.assertEqual(amounts[0], 57216959.0)
+        self.assertEqual(amounts[1], 54051053.0)
+
+    def test_paren_negative_number(self):
+        """会计括号负数：(49,478,429,211.96) → -494.78 亿，不能跳到上期正数。"""
+        text = (
+            "1、合并资产负债表\n单位：元\n"
+            "资产总计 1000 900\n负债合计 400 380\n所有者权益合计 600 520\n"
+            "3、合并利润表\n单位：元\n"
+            "一、营业总收入 100 90\n"
+            "归属于母公司股东的净 (亏损) / 利润  (49.50) 12.16\n"
+        )
+        st = parse_annual_report(text, "2024A", require_identity=False)
+        self.assertAlmostEqual(st.get("net_profit"), -49.50)
+
+    def test_loss_alias_maps_parent_first(self):
+        """亏损公司"净(亏损)/利润"别名：归母口径优先于合并口径。"""
+        text = (
+            "1、合并资产负债表\n单位：元\n"
+            "资产总计 1000 900\n负债合计 400 380\n所有者权益合计 600 520\n"
+            "3、合并利润表\n单位：元\n"
+            "四、净 (亏损) / 利润  (48.70) 20.45\n"
+            "归属于母公司股东的净 (亏损) / 利润  (49.48) 12.16\n"
+        )
+        st = parse_annual_report(text, "2024A", require_identity=False)
+        self.assertAlmostEqual(st.get("net_profit"), -49.48)
+
+    def test_cross_table_pollution_does_not_override(self):
+        """跨表限域：现金流块里的"负债合计"不许覆盖资产负债表块的真值。
+
+        中芯 688981 实测：cf 块吞并附注后，子公司"负债合计 7,565,064"
+        曾冲掉 bs 块真值 124,307,508。
+        """
+        text = (
+            "1、合并资产负债表\n单位：千元\n"
+            "资产总计 353415296 338463197\n"
+            "负债合计 124307508 119992951\n"
+            "所有者权益合计 229107788 218470246\n"
+            "3、合并利润表\n单位：千元\n"
+            "一、营业总收入 57795570 50000000\n"
+            "5、合并现金流量表\n单位：千元\n"
+            "子公司负债合计 7565064 7000000\n"
+            "经营活动产生的现金流量净额 22658629 19000000\n"
+        )
+        st = parse_annual_report(text, "2024A")
+        self.assertAlmostEqual(st.get("total_liabilities"), 124307508000.0)
+        self.assertAlmostEqual(st.meta["identity_diff"], 0.0)
+
+    def test_equity_change_table_stops_block(self):
+        """停止锚点：合并所有者权益变动表标题必须终止当前块（中芯实测）。"""
+        pages = [
+            "5、合并现金流量表\n经营活动产生的现金流量净额 50 40",
+            "6、合并所有者权益变动表\n一、上年年末余额 225508 102332\n负债合计 999 888",
+        ]
+        blocks = split_table_blocks(pages)
+        self.assertNotIn("负债合计", blocks["cf"])
+        self.assertIn("经营活动产生的现金流量净额", blocks["cf"])
+
+    def test_unit_detection_anchors_to_bs_block(self):
+        """单位探测锚定报表块：正文混有其他单位标注也不受影响。"""
+        text = (
+            "管理层讨论\n单位：万元\n某些金额 100 200\n"  # 正文干扰
+            "1、合并资产负债表\n单位：元\n"
+            "资产总计 1000 900\n负债合计 400 380\n所有者权益合计 600 520\n"
+        )
+        st = parse_annual_report(text, "2024A")
+        self.assertEqual(st.meta["detected_unit"], "元")
+        self.assertEqual(st.meta["unit_scale_to_yuan"], 1.0)
+        self.assertAlmostEqual(st.get("total_assets"), 1000.0)
+
+
+class TestEndToEndRealEstate(unittest.TestCase):
+    """端到端：万科 A（房地产，亏损年，纯数字附注号 + 括号负数）。
+
+    与医药/机械/半导体/电子对照：万科 2024 归母巨亏 494.78 亿，
+    利润表用"净(亏损)/利润"+括号负数+纯数字附注号三重特殊版式。
+    """
+
+    FIXTURE = ROOT / "data" / "raw" / "万科A2024年报_三表摘录.txt"
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.FIXTURE.exists():
+            raise unittest.SkipTest(f"缺 fixture：{cls.FIXTURE}")
+        cls.st = parse_annual_report(
+            cls.FIXTURE.read_text(encoding="utf-8"), "2024A",
+            company="万科A", industry="房地产",
+        )
+
+    def test_item_count_and_identity(self):
+        self.assertEqual(len(self.st.items), 17)
+        # 元值带两位小数，浮点相加有亚分误差（实测 0.00024 元），用容差
+        self.assertAlmostEqual(self.st.meta["identity_diff"], 0.0, delta=0.01)
+        self.assertEqual(self.st.meta["detected_unit"], "元")
+
+    def test_key_values_match_eastmoney(self):
+        """营收/成本/归母净利与东财 F10 实测逐位一致。"""
+        self.assertAlmostEqual(self.st.get("revenue"), 343176440712.96, places=2)
+        self.assertAlmostEqual(self.st.get("cost_of_sales"), 308264871439.50, places=2)
+        self.assertAlmostEqual(self.st.get("net_profit"), -49478429211.96, places=2)
+
+    def test_loss_not_mistaken_for_profit(self):
+        """亏损不能被读成正数（括号负数修复的核心断言）。"""
+        self.assertLess(self.st.get("net_profit"), 0)
+        self.assertAlmostEqual(self.st.get("net_profit"), -49478429211.96, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
