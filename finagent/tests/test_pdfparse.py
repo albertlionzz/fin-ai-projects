@@ -444,5 +444,101 @@ class TestEndToEndRealEstate(unittest.TestCase):
         self.assertAlmostEqual(self.st.get("net_profit"), -49478429211.96, places=2)
 
 
+class TestFinancialSectorLayout(unittest.TestCase):
+    """银行/保险极端版式：合并及公司双口径表、多列金额、特殊单位写法。
+
+    工行 601398 用"合并及公司资产负债表"（本集团/本行两口径），每行 4 个
+    金额，目标科目取**第一个**；人寿 601628 用"2024年度合并利润表"（带
+    日期前缀、三列金额），也取第一个。两者单位写法"金额单位均为人民币
+    百万元"与制造业的"单位：元"不同，须扩展识别。
+    """
+
+    def test_table_title_variants(self):
+        """严格整行锚点：兼容序号/日期前缀/合并及公司/续表，排除正文误触发。"""
+        from finagent.pdfparse import _TABLE_ANCHORS
+        for good in [
+            "合并资产负债表", "1、合并资产负债表", "合并资产负债表 (续)",
+            "合并及公司资产负债表", "2024年12月31日合并资产负债表（续）",
+            "2024年度合并利润表", "2024年度合并现金流量表",
+        ]:
+            with self.subTest(title=good):
+                self.assertTrue(any(p.match(good) for p in _TABLE_ANCHORS.values()))
+        # 工行附注正文/目录页码不能误触发
+        for bad in [
+            "子公司少数股东应占的权益在合并资产负债表的股东权益中",
+            "合并及公司资产负债表 11 - 12", "某些披露见合并利润表内。",
+        ]:
+            with self.subTest(title=bad):
+                self.assertFalse(any(p.match(bad) for p in _TABLE_ANCHORS.values()))
+
+    def test_first_column_mode_skips_note_number(self):
+        """首列模式：4 金额行取第一个带千分位数，跳过纯数字附注号。"""
+        from finagent.pdfparse import _line_amounts
+        line = "客户贷款及垫款 6  27,613,781   25,386,933   26,789,370   24,618,384"
+        amounts, _pos = _line_amounts(line, first_column=True)
+        self.assertEqual(amounts, [27613781.0])
+
+    def test_dual_column_statement_identity(self):
+        """工行式四列资产负债表的恒等式：本集团本期三科目自洽。"""
+        text = (
+            "# COLUMN_MODE_FIRST\n合并及公司资产负债表\n金额单位均为人民币百万元\n"
+            "本集团 本行\n"
+            "资产总计   48,821,746   44,697,079   46,712,722   42,892,234\n"
+            "负债合计   44,834,480   40,920,491   42,939,505   39,304,461\n"
+            "股东权益合计   3,987,266   3,776,588   3,773,217   3,587,773\n"
+        )
+        st = parse_annual_report(text, "2024A")
+        self.assertEqual(st.meta["detected_unit"], "百万元")
+        self.assertAlmostEqual(st.get("total_assets"), 48821746000000.0)
+        self.assertAlmostEqual(st.meta["identity_diff"], 0.0)
+
+    def test_parent_equity_alias_no_hijack(self):
+        """保险别名：归母"股东权益合计"不能挤掉含少数股东的真值。"""
+        text = (
+            "# COLUMN_MODE_FIRST\n2024年12月31日合并资产负债表\n金额单位均为人民币百万元\n"
+            "资产总计 6,769,546 5,653,727\n"
+            "负债合计 6,248,298 5,316,011\n"
+            "归属于母公司股东的股东权益合计 509,675 327,784\n"
+            "股东权益合计 521,248 337,716\n"
+        )
+        st = parse_annual_report(text, "2024A")
+        self.assertAlmostEqual(st.get("net_assets"), 509675000000.0)   # 归母
+        self.assertAlmostEqual(st.meta["identity_diff"], 0.0)          # 用含少数股东真值
+
+
+class TestEndToEndBank(unittest.TestCase):
+    """端到端：工商银行（银行，"合并及公司"双口径表，首列取数，百万元）。"""
+
+    FIXTURE = ROOT / "data" / "raw" / "工商银行2024年报_三表摘录.txt"
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.FIXTURE.exists():
+            raise unittest.SkipTest(f"缺 fixture：{cls.FIXTURE}")
+        cls.st = parse_annual_report(
+            cls.FIXTURE.read_text(encoding="utf-8"), "2024A",
+            company="工商银行", industry="银行",
+        )
+
+    def test_unit_and_identity(self):
+        self.assertEqual(self.st.meta["detected_unit"], "百万元")
+        self.assertEqual(self.st.meta["unit_scale_to_yuan"], 1e6)
+        self.assertAlmostEqual(self.st.meta["identity_diff"], 0.0)
+        self.assertEqual(self.st.meta["tables_found"], ["bs", "is", "cf"])
+
+    def test_key_values_match_eastmoney(self):
+        """营收/归母/资产/负债与东财 F10 逐位一致。"""
+        self.assertAlmostEqual(self.st.get("revenue"), 821803000000.0, places=2)
+        self.assertAlmostEqual(self.st.get("net_profit"), 365863000000.0, places=2)
+        self.assertAlmostEqual(self.st.get("total_assets"), 48821746000000.0, places=2)
+        self.assertAlmostEqual(self.st.get("total_liabilities"), 44834480000000.0, places=2)
+
+    def test_graceful_degradation(self):
+        """银行无营业成本/存货——科目少于制造业不是 bug，是合理降级。"""
+        self.assertLess(len(self.st.items), 17)
+        self.assertNotIn("cost_of_sales", self.st.items)
+        self.assertNotIn("inventory", self.st.items)
+
+
 if __name__ == "__main__":
     unittest.main()

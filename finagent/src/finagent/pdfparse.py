@@ -61,6 +61,9 @@ _PDF_ITEMS: dict[str, tuple[str, int]] = {
     # "归属于母公司股东的净(亏损)/利润" / "净(亏损)/利润"（归一化去空白后）。
     "归属于母公司股东的净(亏损)/利润": ("net_profit", 3),
     "归属于母公司所有者的净(亏损)/利润": ("net_profit", 3),
+    # 工行 601398 跨行写法："净利润归属于" / "母公司股东 365,863 …"。
+    # pending 机制拼接后得到明确短语，映射归母口径，不与泛称"母公司股东"冲突。
+    "净利润归属于母公司股东": ("net_profit", 3),
     "归母净利润": ("net_profit", 3),
     "净利润": ("net_profit", 2),          # 含少数股东损益，次选
     "净(亏损)/利润": ("net_profit", 2),   # 亏损年合并口径，次选
@@ -79,6 +82,10 @@ _PDF_ITEMS: dict[str, tuple[str, int]] = {
     "归属于母公司所有者权益（或股东权益）合计": ("net_assets", 3),
     "归属于母公司所有者权益合计": ("net_assets", 3),
     "归属于母公司股东权益合计": ("net_assets", 3),
+    # 保险业写法（中国人寿 601628 实测）："归属于母公司股东的股东权益合计"。
+    # 必须与"股东权益合计"分开——若缺此别名，子串匹配会把它当 total_equity
+    # （归母 509,675 挤掉含少数股东的真值 521,248），恒等式差少数股东权益。
+    "归属于母公司股东的股东权益合计": ("net_assets", 3),
     "所有者权益（或股东权益）合计": ("total_equity", 2),
     "所有者权益合计": ("total_equity", 2),
     "股东权益合计": ("total_equity", 2),
@@ -119,6 +126,8 @@ _PREFIX_RE = re.compile(
 # \d{1,3}(?:,\d{3})*，引擎会把 "1000" 只吃掉前三位 "100"——实测踩过。
 # 所以用 (带逗号的完整分组 | 纯数字串) 的二选一，纯数字分支 \d+ 吃满。
 _AMOUNT_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+# 多口径表首列模式专用：只认带千分位的金额，跳过纯数字行号附注号。
+_AMOUNT_WITH_COMMA_RE = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 # 行尾金额：最多取 2 个（本期 + 上期）。严格锁死 2 个上限——万科 000002
 # 实测一行有 3 个数字（纯数字附注号 42 + 本期 + 上期），若允许 3 个会把附注号
 # 当金额。取行尾最后 2 个，附注号（在金额之前）自然被排除。
@@ -132,14 +141,38 @@ _PAREN_NEG_RE = re.compile(r"\(([\d,]+\.\d+|\d{1,3}(?:,\d{3})+)\)")
 # 表头单位：认定元/万元，用于精度断言与换算标记（本模型 items 存元）。
 # 兼容两种写法："单位：万元" 与年报常见的 "财务附注中报表的单位为：万元"。
 # 单位词按长度降序排列，避免 "元" 抢先匹配掉 "万元" 的 "元"。
-_UNIT_RE = re.compile(r"单位\s*(?:为)?\s*[:：]?\s*(人民币)?(亿元|百万元|万元|千元|元)")
+# 兼容三种写法：
+#   "单位：万元"                     （长春高新/三一/万科）
+#   "财务附注中报表的单位为：万元"
+#   "（除特别注明外，金额单位均为人民币百万元）"（工行/人寿，银行保险年报惯例）
+_UNIT_RE = re.compile(
+    r"单位\s*(?:均为|为)?\s*[:：]?\s*(人民币)?(亿元|百万元|万元|千元|元)"
+)
 
-# 三表标题锚点（合并口径）。年报里标题形如"1、合并资产负债表"、"3、合并利润表"。
+# 三表标题锚点（合并口径）。严格整行匹配——不能只 search 关键词：
+# 工行 601398 附注正文（p218/p255/p318…）反复出现"合并资产负债表"字样，
+# 宽松匹配会在 p218 误激活 bs 块吞掉整份附注；目录页也列出"合并及公司
+# 资产负债表 11 - 12"（带页码）。整行匹配同时兼容三种标题形态：
+#   ① "1、合并资产负债表"（长春高新/三一/万科等）
+#   ② "合并及公司资产负债表"（工行，合并+母公司双表，本集团/本行两列）
+#   ③ "2024年12月31日合并资产负债表" / "2024年度合并利润表"（人寿）
+# 并允许"（续）"续表标题。
+def _table_title(table: str) -> re.Pattern[str]:
+    return re.compile(
+        r"^\s*(?:\d+[、.．]\s*)?"
+        r"(?:\d{4}年(?:度|\d{1,2}月\d{1,2}日))?\s*"  # 人寿"2024年度"/"2024年12月31日"
+        r"合并(?:及公司)?" + table + r"\s*(?:[（(]续[）)])?\s*$"  # 万科"表 (续)"有空格
+    )
 _TABLE_ANCHORS = {
-    "bs": re.compile(r"合并资产负债表"),
-    "is": re.compile(r"合并利润表"),
-    "cf": re.compile(r"合并现金流量表"),
+    "bs": _table_title("资产负债表"),
+    "is": _table_title("利润表"),
+    "cf": _table_title("现金流量表"),
 }
+# 首列模式：这类表每行按"本集团本期/上期（+本行本期/上期）"或"三年"排列，
+# 目标科目要取**第一个金额**，不能取行尾两个。工行"合并及公司"表、人寿带
+# 日期前缀表都属于此类。识别锚点在标题行上，插入哨兵传给 _parse_block。
+_FIRST_COLUMN_HINT = re.compile(r"合并及公司|\d{4}年")
+_COLUMN_MODE_MARK = "# COLUMN_MODE_FIRST"
 # 遇到母公司表 / 下一张合并表 / 所有者权益变动表的标题就停止当前区块，防止串表。
 # 所有者权益变动表必须纳入：中芯国际 688981 现金流量表后紧跟"合并所有者权益
 # 变动表"，旧锚点漏掉它 → cf 块吞并整份附注（实测 4841 行），附注里子公司
@@ -217,6 +250,10 @@ def split_table_blocks(pages: list[str]) -> dict[str, str]:
                     break
             if matched_table:
                 active = matched_table
+                # 工行"合并及公司 X 表"/人寿"2024年 X 表"为多口径/多列布局，
+                # 每行第一个金额才是本集团本期——插哨兵让 _parse_block 切换取列。
+                if _FIRST_COLUMN_HINT.search(stripped):
+                    blocks[active].append(_COLUMN_MODE_MARK)
                 blocks[active].append(stripped)
                 continue
             if active and _TABLE_STOPS.search(stripped):
@@ -294,13 +331,18 @@ _NOTE_REF_RE = re.compile(
     r"(?:[一二三四五六七八九十百]+|\d{1,2}|[（(][一二三四五六七八九十百\d]+[）)])\s*[、,，]\s*\d{1,2}(?![\d,])\s*"
 )
 
-def _line_amounts(line: str) -> tuple[list[float], int]:
+def _line_amounts(line: str, *, first_column: bool = False) -> tuple[list[float], int]:
     """返回 (行内识别到的金额列表, 第一个金额在清洗后行内的起始位置)。
 
     两步：①先从行里删掉附注索引号（"七、54"这种），②再用行尾数字正则取
     本期/上期金额。**不用数字位数区分附注号和金额**——年报科目金额也可能
     很小（如每股收益 5.38、小额科目 600），按位数切会误伤。附注号的唯一
     可靠特征是"中文数字/序号 + 顿号 + 数字"这个结构本身。
+
+    first_column=True（工行/人寿多口径表）：取行内**第一个**金额（本集团
+    本期），而非行尾两个。这类表每行是"本集团本期 本集团上期 本行本期
+    本行上期"或"三年金额"，目标只要第一个。纯数字附注号（工行行号 6）
+    用"带千分位的金额优先"跳过——附注号是个位数且无千分位。
     """
     # 用等长空格替换附注号，保证清洗前后位置一一对应——调用方要用 pos 切原始行取科目名
     cleaned = _NOTE_REF_RE.sub(lambda m: " " * len(m.group(0)), line)
@@ -311,6 +353,20 @@ def _line_amounts(line: str) -> tuple[list[float], int]:
         inner = mm.group(1)
         return "-" + inner + " " * (len(mm.group(0)) - len(inner) - 1)
     cleaned = _PAREN_NEG_RE.sub(_paren_neg, cleaned)
+    if first_column:
+        # 多口径表：取第一个"带千分位"的金额（本集团本期）。千分位是金额
+        # 的可靠特征——纯数字附注号（工行行号 6/19）无千分位，被自然跳过。
+        # 若某行金额确实无千分位（小额），退回第一个普通数字 token。
+        candidates = list(_AMOUNT_WITH_COMMA_RE.finditer(cleaned))
+        if not candidates:
+            candidates = list(_AMOUNT_RE.finditer(cleaned))
+        if not candidates:
+            return [], -1
+        tok = candidates[0]
+        try:
+            return [_to_amount(tok.group(0))], tok.start()
+        except ValueError:
+            return [], -1
     m = _TRAILING_NUMS_RE.search(cleaned)
     if not m:
         return [], -1
@@ -341,11 +397,15 @@ def _parse_block(
     picked: dict[str, tuple[float, int]] = {}
     unrecognized: list[str] = []
     pending: list[str] = []  # 累积的跨行科目名片段
+    first_column = False  # 多口径表（工行/人寿）取首列而非行尾
     for raw in block.splitlines():
         line = raw.strip()
+        if line == _COLUMN_MODE_MARK:
+            first_column = True
+            continue
         if not line or line.startswith("#"):
             continue
-        amounts, pos = _line_amounts(line)
+        amounts, pos = _line_amounts(line, first_column=first_column)
         if not amounts:
             # 无金额的文字行：可能是跨行科目名，暂存
             if re.search(r"[\u4e00-\u9fff]", line):
